@@ -149,6 +149,7 @@ select.inline{width:auto;padding:8px 10px}
   <div class="bar">
     <div class="logo"><span>CZ↔EN</span> Slovníček</div>
     <nav id="nav">
+      <button data-view="daily"><span class="ni">⏱️</span> 5 minut</button>
       <button data-view="practice"><span class="ni">🎴</span> Procvičovat</button>
       <button data-view="zero"><span class="ni">🌱</span> Od nuly</button>
       <button data-view="words"><span class="ni">📚</span> Slovíčka</button>
@@ -616,8 +617,8 @@ function save() {
 
 /* --- Ukládání k účtu (soukromá data každého uživatele) --- */
 const CHUNK = 300;
-const packWords = ws => ws.map(w => [w.id, w.areaId, w.en, w.ipa || "", w.cz || "", w.status === "umim" ? 1 : 0, w.enCz || 0, w.czEn || 0, w.created || 0]);
-const unpackWords = a => a.map(r => ({ id: r[0], areaId: r[1], en: r[2], ipa: r[3], cz: r[4], status: r[5] ? "umim" : "neumim", enCz: r[6] || 0, czEn: r[7] || 0, created: r[8] || 0 }));
+const packWords = ws => ws.map(w => [w.id, w.areaId, w.en, w.ipa || "", w.cz || "", w.status === "umim" ? 1 : 0, w.enCz || 0, w.czEn || 0, w.created || 0, w.seen || 0]);
+const unpackWords = a => a.map(r => ({ id: r[0], areaId: r[1], en: r[2], ipa: r[3], cz: r[4], status: r[5] ? "umim" : "neumim", enCz: r[6] || 0, czEn: r[7] || 0, created: r[8] || 0, seen: r[9] || 0 }));
 async function cloudInit() {
   if (!hasClaude()) return false;
   const [db, user] = await withTimeout(Promise.all([claude.use("db"), claude.use("user")]), 12000);
@@ -978,7 +979,7 @@ async function show(v) {
   view = v; $$("#nav button").forEach(b => b.classList.toggle("active", b.dataset.view === v)); render(); window.scrollTo(0, 0);
 }
 $$("#nav button").forEach(b => b.onclick = () => show(b.dataset.view));
-function render() { ({ practice: renderPractice, zero: renderZero, words: renderWords, add: renderAdd, areas: renderAreas })[view](); }
+function render() { ({ daily: renderDaily, practice: renderPractice, zero: renderZero, words: renderWords, add: renderAdd, areas: renderAreas })[view](); }
 
 /* Motiv */
 function applyTheme() {
@@ -1060,8 +1061,9 @@ function bindCardStage(w, onAnswer) {
   const card = $("#card");
   card.onclick = e => { if (e.target.closest("[data-say]")) return; flipped = !flipped; card.classList.toggle("flipped", flipped); };
   $$("[data-say]", card).forEach(b => b.onclick = e => { e.stopPropagation(); speak(w.en); });
-  $("#bOk").onclick = () => onAnswer(true);
-  $("#bBad").onclick = () => onAnswer(false);
+  /* zapamatuj si, kdy bylo slovíčko naposledy procvičeno (denní trénink podle toho vybírá) */
+  $("#bOk").onclick = () => { w.seen = Date.now(); onAnswer(true); };
+  $("#bBad").onclick = () => { w.seen = Date.now(); onAnswer(false); };
 }
 const dots = (n, max = 2) => `<span class="dots">${Array.from({ length: max }, (_, i) => `<span class="dot ${n > i ? "on" : ""}"></span>`).join("")}</span>`;
 function renderPractice() {
@@ -1106,13 +1108,117 @@ function renderPractice() {
     S.settings.practiceSet = b.dataset.set; save(); cur = null; lastId = null; renderPractice(); });
 }
 document.addEventListener("keydown", e => {
-  if ((view !== "practice" && view !== "zero") || $(".overlay") || /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
+  if ((view !== "practice" && view !== "zero" && view !== "daily") || $(".overlay") || /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
   if (!$("#card")) return;
-  const ans = view === "zero" ? zAnswer : answer;
+  const ans = view === "zero" ? zAnswer : view === "daily" ? dAnswer : answer;
   if (e.key === " " || e.key === "Enter") { const c = $("#card"); e.preventDefault(); flipped = !flipped; c.classList.toggle("flipped", flipped); }
   else if (e.key === "ArrowLeft") ans(true);
   else if (e.key === "ArrowRight") ans(false);
 });
+
+/* ============ DENNÍ TRÉNINK (5 minut) ============ */
+/* Mix: nová slovíčka (Neumím), fráze (oblast „Fráze…“) a opakování ze složky Umím. Kolo jen v paměti, pokrok slovíček se ukládá hned. */
+const D_SECS = 300, D_NEW = 8, D_PHR = 5, D_REV = 7;
+let D = null, dTimer = null;
+const today = () => new Date().toLocaleDateString("sv-SE");
+const phraseArea = () => S.areas.find(a => /fráze|spojení/i.test(a.name));
+const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+function dailyInfo() {
+  const d = S.settings.daily || { last: "", streak: 0 };
+  const y = new Date(); y.setDate(y.getDate() - 1);
+  const alive = d.last === today() || d.last === y.toLocaleDateString("sv-SE");
+  return { doneToday: d.last === today(), streak: alive ? d.streak || 0 : 0 };
+}
+function dStart() {
+  const pa = phraseArea(), pid = pa && pa.id;
+  /* vždy ta slovíčka, která jsi nejdéle neviděla (nikdy neviděná jako první); při shodě náhodně */
+  const oldest = (list, n) => shuffle(list).sort((a, b) => (a.seen || 0) - (b.seen || 0)).slice(0, n);
+  const fresh = oldest(S.words.filter(w => w.status === "neumim" && w.areaId !== pid), D_NEW);
+  const phr = oldest(S.words.filter(w => w.status === "neumim" && w.areaId === pid), D_PHR);
+  const revw = oldest(S.words.filter(w => w.status === "umim"), D_REV);
+  /* nejdřív slovíčka (nová + opakování) promíchaně, fráze až na konec */
+  const q = [...shuffle([
+    ...fresh.map(w => ({ id: w.id, kind: "new", dir: pickDir(w) })),
+    ...revw.map(w => ({ id: w.id, kind: "review", dir: Math.random() < .5 ? "cz" : "en" }))]),
+    ...phr.map(w => ({ id: w.id, kind: "phrase", dir: Math.random() < .75 ? "cz" : "en" }))];
+  if (!q.length) { toast("Zatím tu nejsou žádná slovíčka k tréninku."); return; }
+  D = { q, end: Date.now() + D_SECS * 1000, timeUp: false, ok: 0, bad: 0, learned: 0, back: 0, total: q.length, retried: new Set(), done: false };
+  flipped = false; renderDaily();
+  clearInterval(dTimer); dTimer = setInterval(dTick, 1000);
+}
+function dLeft() { return Math.max(0, Math.round((D.end - Date.now()) / 1000)); }
+function dTick() {
+  if (!D || D.done || view !== "daily") { clearInterval(dTimer); return; }
+  const l = dLeft(), el = $("#dTime");
+  if (el) el.textContent = `${Math.floor(l / 60)}:${String(l % 60).padStart(2, "0")}`;
+  if (l === 0 && !D.timeUp) { D.timeUp = true; const n = $("#dNote"); if (n) n.textContent = "⏰ Čas vypršel – dokonči tuhle kartu a máš hotovo."; }
+}
+function dFinish() {
+  D.done = true; clearInterval(dTimer);
+  const inf = dailyInfo(), d = S.settings.daily || {};
+  if (D.ok + D.bad < 5 && D.q.length && !D.timeUp) return;   /* příliš krátké kolo se do série nepočítá */
+  if (!inf.doneToday) S.settings.daily = { last: today(), streak: inf.streak + 1 };
+  else S.settings.daily = { last: today(), streak: Math.max(1, d.streak || 1) };
+  save();
+}
+function dAnswer(ok) {
+  if (!D || D.done || !D.q.length) return;
+  const c = D.q.shift(), w = S.words.find(x => x.id === c.id);
+  if (w) {
+    if (c.kind === "review") {
+      if (!ok && w.status === "umim") { setStatus(w, "neumim"); D.back++; toast(`↩️ „${w.en}“ vráceno do složky Neumím`); }
+    } else if (w.status === "neumim" && scoreAnswer(w, c.dir, ok)) D.learned++;
+    w.seen = Date.now();
+    if (ok) D.ok++; else { D.bad++; if (!D.retried.has(c.id)) { D.retried.add(c.id);
+      const again = { ...c, kind: c.kind === "review" ? "new" : c.kind };
+      const fp = D.q.findIndex(x => x.kind === "phrase");   /* chybné slovíčko se vrátí ještě před frázemi */
+      if (c.kind !== "phrase" && fp >= 0) D.q.splice(fp, 0, again); else D.q.push(again); } }
+    save();
+  }
+  flipped = false;
+  if (!D.q.length || D.timeUp || dLeft() === 0) dFinish();
+  renderDaily();
+}
+function renderDaily() {
+  const inf = dailyInfo();
+  if (!D) {
+    const pa = phraseArea();
+    const nNew = S.words.filter(w => w.status === "neumim" && (!pa || w.areaId !== pa.id)).length;
+    const nPhr = pa ? S.words.filter(w => w.status === "neumim" && w.areaId === pa.id).length : 0;
+    const nRev = S.words.filter(w => w.status === "umim").length;
+    $("#app").innerHTML = `<h2>⏱️ Denní trénink – 5 minut</h2>
+      <div class="panel">
+        <div class="stats" style="margin-bottom:12px"><span class="pill">🔥 Série: ${inf.streak} ${inf.streak === 1 ? "den" : inf.streak >= 2 && inf.streak <= 4 ? "dny" : "dní"}</span>
+          <span class="pill ${inf.doneToday ? "ok" : ""}">${inf.doneToday ? "✓ Dnes hotovo" : "Dnes ještě ne"}</span></div>
+        <p class="muted" style="margin-top:0">Krátké kolo na každý den. Dostaneš mix:</p>
+        <ul class="muted" style="margin-top:0">
+          <li>až ${D_NEW} slovíček, která se učíš (ze všech oblastí) – zbývá ${nNew}</li>
+          <li>až ${D_REV} slovíček na kontrolu ze složky Umím – máš ${nRev}</li>
+          <li>na konec až ${D_PHR} frází ${pa ? `z oblasti „${esc(pa.name)}“` : "(zatím nemáš oblast s frázemi)"} – zbývá ${nPhr}</li></ul>
+        <p class="small muted">Slovíčko ze složky Umím: stačí jedna chyba a vrátí se do Neumím. Nové slovíčko se naučíš, když ho 2× správně přeložíš v obou směrech. Co nevíš, přijde ještě jednou. Vybírají se vždy slovíčka, která jsi nejdéle neviděla, takže se postupně vystřídají všechna.</p>
+        <button class="btn primary" id="dGo">▶ ${inf.doneToday ? "Trénovat znovu" : "Začít dnešní trénink"}</button></div>`;
+    $("#dGo").onclick = dStart; return;
+  }
+  if (D.done) {
+    $("#app").innerHTML = `<div class="panel empty"><div class="big">🎉</div><h3>Dnešní trénink hotový!</h3>
+      <div class="stats" style="justify-content:center;margin:12px 0"><span class="pill ok">✓ ${D.ok}</span><span class="pill bad">✗ ${D.bad}</span>
+        <span class="pill">🔥 Série: ${inf.streak}</span>${D.learned ? `<span class="pill ok">Naučeno: ${D.learned}</span>` : ""}${D.back ? `<span class="pill bad">Zpět do Neumím: ${D.back}</span>` : ""}</div>
+      <p class="muted">Zítra zase!</p><div class="row" style="justify-content:center"><button class="btn" id="dHome">Zpět</button><button class="btn primary" id="dMore">Ještě jedno kolo</button></div></div>`;
+    $("#dHome").onclick = () => { D = null; renderDaily(); };
+    $("#dMore").onclick = () => { D = null; dStart(); };
+    return;
+  }
+  const c = D.q[0], w = S.words.find(x => x.id === c.id);
+  if (!w) { D.q.shift(); if (!D.q.length) dFinish(); return renderDaily(); }
+  const l = dLeft(), lbl = { new: "🆕 Nové", phrase: "💬 Fráze", review: "🔁 Opakování" }[c.kind];
+  $("#app").innerHTML = `<div class="p-top"><div class="grow"><b>⏱️ <span id="dTime">${Math.floor(l / 60)}:${String(l % 60).padStart(2, "0")}</span></b>
+      <span class="muted small">· zbývá ${D.q.length} karet · ${lbl}</span></div>
+      <span class="pill ok">✓ ${D.ok}</span><span class="pill bad">✗ ${D.bad}</span><button class="btn sm" id="dStop">Ukončit</button></div>
+    <p class="small muted" id="dNote" style="margin:-6px 0 12px">${D.timeUp ? "⏰ Čas vypršel – dokonči tuhle kartu a máš hotovo." : ""}</p>
+    ${cardStageHTML(w, c.dir, c.kind === "review" ? { en: false, cz: false } : null)}`;
+  bindCardStage(w, dAnswer);
+  $("#dStop").onclick = () => { dFinish(); renderDaily(); };
+}
 
 /* ============ UČÍM SE OD NULY ============ */
 /* Z = rozjeté kolo (jen v paměti – po odchodu se zahodí) */
@@ -1439,7 +1545,7 @@ async function importBackup(file) {
   const mode = await ask("Obnovit ze zálohy", `Záloha obsahuje ${d.areas.length} oblastí a ${d.words.length} slovíček.<br><br><b>Sloučit</b> = přidá chybějící k tvým současným.<br><b>Nahradit</b> = smaže současná data a nahradí je zálohou.`,
     [{ label: "Zrušit", value: null }, { label: "Nahradit vše", value: "replace", cls: "danger" }, { label: "Sloučit", value: "merge", cls: "primary" }]);
   if (!mode) return;
-  const clean = w => ({ id: w.id || uid(), areaId: w.areaId, en: String(w.en || ""), ipa: String(w.ipa || ""), cz: String(w.cz || ""), status: w.status === "umim" ? "umim" : "neumim", enCz: +w.enCz || 0, czEn: +w.czEn || 0, created: +w.created || Date.now() });
+  const clean = w => ({ id: w.id || uid(), areaId: w.areaId, en: String(w.en || ""), ipa: String(w.ipa || ""), cz: String(w.cz || ""), status: w.status === "umim" ? "umim" : "neumim", enCz: +w.enCz || 0, czEn: +w.czEn || 0, created: +w.created || Date.now(), seen: +w.seen || 0 });
   if (mode === "replace") {
     S = { v: 1, areas: d.areas.map(a => ({ id: a.id, name: String(a.name) })), words: d.words.map(clean).filter(w => w.en), settings: Object.assign({}, S.settings, { practiceArea: "all" }) };
     const ids = new Set(S.areas.map(a => a.id)); S.words.forEach(w => { if (!ids.has(w.areaId)) w.areaId = S.areas[0].id; });
